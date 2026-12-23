@@ -1,0 +1,221 @@
+import cors from 'cors';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import multer from 'multer';
+import { v4 as uuidv4 } from 'uuid';
+import { StudioDB } from './db.js';
+import { listLocalModels, streamChatCompletion, type OpenAIMessage } from './llm.js';
+import { analyzeLocalModeration } from './moderation.js';
+
+export interface CreateAppOptions {
+  dbPath?: string;
+  avatarsDir?: string;
+  staticDir?: string;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
+  const dataDir = path.resolve(process.cwd(), 'data');
+  const dbPath = options.dbPath ?? path.join(dataDir, 'studio.db');
+  const avatarsDir = options.avatarsDir ?? path.join(dataDir, 'avatars');
+  const staticDir = options.staticDir ?? path.resolve(process.cwd(), 'dist', 'client');
+
+  fs.mkdirSync(avatarsDir, { recursive: true });
+
+  const db = new StudioDB(dbPath);
+  const app = express();
+
+  app.use(cors());
+  app.use(express.json({ limit: '4mb' }));
+  app.use('/avatars', express.static(avatarsDir));
+
+  const storage = multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, avatarsDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '.png').slice(0, 10) || '.png';
+      cb(null, `${uuidv4()}${ext}`);
+    },
+  });
+  const upload = multer({ storage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'omarchy-character-studio' });
+  });
+
+  // Characters CRUD
+  app.get('/api/characters', (req, res) => {
+    const mode = typeof req.query.mode === 'string' ? req.query.mode : undefined;
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    res.json(db.listCharacters(mode, q));
+  });
+
+  app.get('/api/characters/:id', (req, res) => {
+    const char = db.getCharacter(req.params.id);
+    if (!char) return res.status(404).json({ error: 'Character not found' });
+    res.json(char);
+  });
+
+  app.post('/api/characters', (req, res) => {
+    const { name, mode, system_prompt } = req.body || {};
+    if (!name || !mode || !system_prompt) {
+      return res.status(400).json({ error: 'name, mode, and system_prompt are required' });
+    }
+    const created = db.createCharacter({
+      name: String(name),
+      mode,
+      tagline: String(req.body.tagline || ''),
+      system_prompt: String(system_prompt),
+      greeting: String(req.body.greeting || ''),
+      identity_role: String(req.body.identity_role || ''),
+      personality_traits: Array.isArray(req.body.personality_traits) ? req.body.personality_traits : [],
+      suggested_activities: Array.isArray(req.body.suggested_activities) ? req.body.suggested_activities : [],
+      avatar_url: String(req.body.avatar_url || ''),
+      content_rating: req.body.content_rating === 'mature' ? 'mature' : 'sfw',
+      tags: Array.isArray(req.body.tags) ? req.body.tags : [],
+    });
+    res.status(201).json(created);
+  });
+
+  app.put('/api/characters/:id', (req, res) => {
+    const updated = db.updateCharacter(req.params.id, req.body || {});
+    if (!updated) return res.status(404).json({ error: 'Character not found' });
+    res.json(updated);
+  });
+
+  app.delete('/api/characters/:id', (req, res) => {
+    const ok = db.deleteCharacter(req.params.id);
+    if (!ok) return res.status(404).json({ error: 'Character not found' });
+    res.json({ deleted: true });
+  });
+
+  // Avatar upload
+  app.post('/api/avatars/upload', upload.single('avatar'), (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No avatar file provided' });
+    }
+    res.status(201).json({ avatar_url: `/avatars/${req.file.filename}` });
+  });
+
+  // Sessions & Messages
+  app.get('/api/sessions', (req, res) => {
+    const characterId = typeof req.query.characterId === 'string' ? req.query.characterId : undefined;
+    res.json(db.listSessions(characterId));
+  });
+
+  app.post('/api/sessions', (req, res) => {
+    const { characterId, title } = req.body || {};
+    if (!characterId) return res.status(400).json({ error: 'characterId is required' });
+    try {
+      const session = db.createSession(String(characterId), typeof title === 'string' ? title : undefined);
+      res.status(201).json(session);
+    } catch (err) {
+      res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/sessions/:id', (req, res) => {
+    const ok = db.deleteSession(req.params.id);
+    if (!ok) return res.status(404).json({ error: 'Session not found' });
+    res.json({ deleted: true });
+  });
+
+  app.get('/api/sessions/:id/messages', (req, res) => {
+    const session = db.getSession(req.params.id);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    res.json(db.listMessages(req.params.id));
+  });
+
+  // Streaming Chat (SSE)
+  app.post('/api/sessions/:id/chat', async (req, res) => {
+    const session = db.getSession(req.params.id);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    const char = db.getCharacter(session.character_id);
+    if (!char) return res.status(404).json({ error: 'Character not found' });
+
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!content) return res.status(400).json({ error: 'content is required' });
+
+    const settings = db.getSettings();
+    const userFlags = settings.moderationEnabled ? analyzeLocalModeration(content) : [];
+    const userMsg = db.addMessage(session.id, 'user', content, userFlags);
+
+    const history = db.listMessages(session.id);
+    const systemPromptParts = [
+      char.system_prompt,
+      char.identity_role ? `Identity/Role: ${char.identity_role}` : '',
+      char.personality_traits.length ? `Personality Traits: ${char.personality_traits.join(', ')}` : '',
+    ].filter(Boolean);
+
+    const llmMessages: OpenAIMessage[] = [
+      { role: 'system', content: systemPromptParts.join('\n') },
+      ...history.map((m) => ({ role: m.role, content: m.content })),
+    ];
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.write(`data: ${JSON.stringify({ type: 'user_message', message: userMsg })}\n\n`);
+
+    let fullAssistantReply = '';
+    try {
+      for await (const token of streamChatCompletion(settings, llmMessages)) {
+        fullAssistantReply += token;
+        res.write(`data: ${JSON.stringify({ type: 'token', token })}\n\n`);
+      }
+      const assistantFlags = settings.moderationEnabled ? analyzeLocalModeration(fullAssistantReply) : [];
+      const assistantMsg = db.addMessage(session.id, 'assistant', fullAssistantReply, assistantFlags);
+      res.write(`data: ${JSON.stringify({ type: 'done', message: assistantMsg })}\n\n`);
+    } catch (err) {
+      res.write(`data: ${JSON.stringify({ type: 'error', error: (err as Error).message })}\n\n`);
+    } finally {
+      res.end();
+    }
+  });
+
+  // Settings & Local Model Discovery
+  app.get('/api/settings', (_req, res) => {
+    res.json(db.getSettings());
+  });
+
+  app.put('/api/settings', (req, res) => {
+    const updated = db.updateSettings(req.body || {});
+    res.json(updated);
+  });
+
+  app.get('/api/models', async (_req, res) => {
+    const settings = db.getSettings();
+    try {
+      const models = await listLocalModels(settings);
+      res.json({ models, baseUrl: settings.llmBaseUrl });
+    } catch (err) {
+      res.status(502).json({
+        models: [],
+        baseUrl: settings.llmBaseUrl,
+        error: (err as Error).message,
+      });
+    }
+  });
+
+  // Serve built frontend in production
+  if (fs.existsSync(staticDir)) {
+    app.use(express.static(staticDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/avatars/')) return next();
+      res.sendFile(path.join(staticDir, 'index.html'));
+    });
+  }
+
+  return { app, db };
+}
+
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith('server/index.ts') || process.argv[1].endsWith('server/index.js'));
+
+if (isDirectRun) {
+  const port = Number(process.env.PORT || 4177);
+  const { app } = createApp();
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`[omarchy-character-studio] Server running at http://localhost:${port}`);
+  });
+}

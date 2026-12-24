@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Omarchy Character Studio
 Comment=Local-first AI character, roleplay, and story studio
-Exec=/usr/bin/env bash -c 'cd "$HOME/ai/omarchy-character-studio" && ./start.sh'
+Exec=/usr/bin/env bash -c 'cd "$HOME/AI/omarchy-character-studio" && ./start.sh'
 Terminal=true
 Type=Application
 Categories=Development;Utility;

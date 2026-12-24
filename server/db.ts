@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
@@ -57,15 +57,14 @@ interface MessageRow {
 }
 
 export class StudioDB {
-  private db: Database.Database;
+  private db: DatabaseSync;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
-    this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('foreign_keys = ON');
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     this.initSchema();
     this.seedDefaults();
   }
@@ -231,7 +230,7 @@ export class StudioDB {
     }
     sql += ' ORDER BY created_at DESC';
 
-    const rows = this.db.prepare(sql).all(...params) as CharacterRow[];
+    const rows = this.db.prepare(sql).all(...params) as unknown as CharacterRow[];
     return rows.map((r) => this.mapCharacter(r));
   }
 
@@ -309,7 +308,7 @@ export class StudioDB {
             .prepare('SELECT * FROM sessions WHERE character_id = ? ORDER BY updated_at DESC')
             .all(characterId)
         : this.db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC').all()
-    ) as SessionRow[];
+    ) as unknown as SessionRow[];
 
     return rows.map((r) => ({ ...r, is_shared: Boolean(r.is_shared) }));
   }
@@ -347,7 +346,7 @@ export class StudioDB {
   listMessages(sessionId: string): ChatMessage[] {
     const rows = this.db
       .prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC')
-      .all(sessionId) as MessageRow[];
+      .all(sessionId) as unknown as MessageRow[];
     return rows.map((r) => ({
       ...r,
       moderation_flags: JSON.parse(r.moderation_flags || '[]'),
@@ -395,14 +394,18 @@ export class StudioDB {
     const stmt = this.db.prepare(
       'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
     );
-    const tx = this.db.transaction((entries: [string, unknown][]) => {
-      for (const [k, v] of entries) {
+    this.db.exec('BEGIN');
+    try {
+      for (const [k, v] of Object.entries(patch)) {
         if (v !== undefined) {
           stmt.run(k, JSON.stringify(v));
         }
       }
-    });
-    tx(Object.entries(patch));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
     return this.getSettings();
   }
 

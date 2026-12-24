@@ -29,3 +29,17 @@ Then open `http://localhost:4177` in your browser and click **Local LLM** in the
 ```bash
 cp omarchy-character-studio.desktop ~/.local/share/applications/
 ```
+
+## Remote Access (Cloudflare Tunnel + Access)
+
+The server listens on `127.0.0.1` only by default, so the tunnel is the only way in from outside your machine. Set `HOST=0.0.0.0 ./start.sh` if you intentionally want LAN access.
+
+1. **Protect the hostname first**: Cloudflare dashboard → Zero Trust → Access → Applications → Add → Self-hosted → your hostname (e.g. `characters.demiggwp.me`) → Allow policy with your email.
+2. **Install cloudflared**: `sudo pacman -S cloudflared`
+3. **Run the studio and the tunnel** (two terminals):
+   ```bash
+   ./start.sh
+   ./tunnel.sh characters.demiggwp.me
+   ```
+
+`tunnel.sh` handles login, tunnel creation, DNS routing, and writes `~/.cloudflared/omarchy-studio.yml` (see `cloudflared.example.yml`).

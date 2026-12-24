@@ -9,10 +9,8 @@ if [ ! -d "node_modules" ]; then
   npm install
 fi
 
-if [ ! -d "dist/client" ] || [ ! -d "dist/server" ]; then
-  echo "[omarchy-character-studio] Building production bundle..."
-  npm run build
-fi
+echo "[omarchy-character-studio] Building production bundle..."
+npm run build
 
 PORT="${PORT:-4177}"
 echo "[omarchy-character-studio] Starting on http://localhost:${PORT}"

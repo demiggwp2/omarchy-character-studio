@@ -1,0 +1,11 @@
+# Template for ~/.cloudflared/omarchy-studio.yml (tunnel.sh generates this automatically).
+# Replace <TUNNEL-ID> and the hostname, then run:
+#   cloudflared tunnel --config ~/.cloudflared/omarchy-studio.yml run omarchy-studio
+
+tunnel: <TUNNEL-ID>
+credentials-file: /home/<user>/.cloudflared/<TUNNEL-ID>.json
+
+ingress:
+  - hostname: characters.demiggwp.me
+    service: http://127.0.0.1:4177
+  - service: http_status:404

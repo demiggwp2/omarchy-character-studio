@@ -279,8 +279,9 @@ const isDirectRun =
 
 if (isDirectRun) {
   const port = Number(process.env.PORT || 4177);
+  const host = process.env.HOST || '127.0.0.1';
   const { app } = createApp();
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`[omarchy-character-studio] Server running at http://localhost:${port}`);
+  app.listen(port, host, () => {
+    console.log(`[omarchy-character-studio] Server running at http://${host}:${port}`);
   });
 }

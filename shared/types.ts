@@ -31,11 +31,19 @@ export interface ModerationFlag {
   matched: string[];
 }
 
+export interface MediaAttachment {
+  url: string;
+  mimeType: string;
+  name: string;
+  kind: 'image' | 'video';
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  attachments: MediaAttachment[];
   moderation_flags: ModerationFlag[];
   created_at: string;
 }

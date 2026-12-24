@@ -1,4 +1,4 @@
-import type { Character, ChatMessage, ChatSession, StudioSettings } from '../../shared/types';
+import type { Character, ChatMessage, ChatSession, MediaAttachment, StudioSettings } from '../../shared/types';
 
 export async function fetchCharacters(mode?: string, q?: string): Promise<Character[]> {
   const params = new URLSearchParams();
@@ -44,6 +44,17 @@ export async function uploadAvatar(file: File): Promise<string> {
   if (!res.ok) throw new Error('Failed to upload avatar');
   const data = (await res.json()) as { avatar_url: string };
   return data.avatar_url;
+}
+
+export async function uploadMedia(file: File): Promise<MediaAttachment> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch('/api/media/upload', { method: 'POST', body: form });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Upload failed' }));
+    throw new Error(err.error || 'Failed to upload media');
+  }
+  return res.json();
 }
 
 export async function fetchSessions(characterId?: string): Promise<ChatSession[]> {
@@ -103,12 +114,13 @@ export async function streamChat(
     onToken: (token: string) => void;
     onDone: (msg: ChatMessage) => void;
     onError: (err: string) => void;
-  }
+  },
+  attachments: MediaAttachment[] = []
 ) {
   const res = await fetch(`/api/sessions/${sessionId}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, attachments }),
   });
 
   if (!res.ok || !res.body) {

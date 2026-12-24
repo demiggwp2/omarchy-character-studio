@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   ChatSession,
   ContentRating,
+  MediaAttachment,
   ModerationFlag,
   StudioSettings,
 } from '../shared/types.js';
@@ -52,6 +53,7 @@ interface MessageRow {
   session_id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  attachments: string;
   moderation_flags: string;
   created_at: string;
 }
@@ -102,6 +104,7 @@ export class StudioDB {
         session_id TEXT NOT NULL,
         role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
         content TEXT NOT NULL,
+        attachments TEXT NOT NULL DEFAULT '[]',
         moderation_flags TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
@@ -112,6 +115,12 @@ export class StudioDB {
         value TEXT NOT NULL
       );
     `);
+
+    // Safe migration for existing databases created before attachments support
+    const cols = this.db.prepare("PRAGMA table_info('messages')").all() as { name: string }[];
+    if (!cols.some((c) => c.name === 'attachments')) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
+    }
   }
 
   private seedDefaults() {
@@ -349,6 +358,7 @@ export class StudioDB {
       .all(sessionId) as unknown as MessageRow[];
     return rows.map((r) => ({
       ...r,
+      attachments: JSON.parse(r.attachments || '[]'),
       moderation_flags: JSON.parse(r.moderation_flags || '[]'),
     }));
   }
@@ -357,21 +367,23 @@ export class StudioDB {
     sessionId: string,
     role: 'user' | 'assistant' | 'system',
     content: string,
-    moderationFlags: ModerationFlag[] = []
+    moderationFlags: ModerationFlag[] = [],
+    attachments: MediaAttachment[] = []
   ): ChatMessage {
     const id = uuidv4();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        'INSERT INTO messages (id, session_id, role, content, moderation_flags, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO messages (id, session_id, role, content, attachments, moderation_flags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(id, sessionId, role, content, JSON.stringify(moderationFlags), now);
+      .run(id, sessionId, role, content, JSON.stringify(attachments), JSON.stringify(moderationFlags), now);
     this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, sessionId);
     return {
       id,
       session_id: sessionId,
       role,
       content,
+      attachments,
       moderation_flags: moderationFlags,
       created_at: now,
     };

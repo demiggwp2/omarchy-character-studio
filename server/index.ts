@@ -5,12 +5,14 @@ import path from 'node:path';
 import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { StudioDB } from './db.js';
-import { listLocalModels, streamChatCompletion, type OpenAIMessage } from './llm.js';
+import { listLocalModels, streamChatCompletion, type OpenAIContentPart, type OpenAIMessage } from './llm.js';
 import { analyzeLocalModeration } from './moderation.js';
+import type { MediaAttachment } from '../shared/types.js';
 
 export interface CreateAppOptions {
   dbPath?: string;
   avatarsDir?: string;
+  uploadsDir?: string;
   staticDir?: string;
 }
 
@@ -18,16 +20,19 @@ export function createApp(options: CreateAppOptions = {}) {
   const dataDir = path.resolve(process.cwd(), 'data');
   const dbPath = options.dbPath ?? path.join(dataDir, 'studio.db');
   const avatarsDir = options.avatarsDir ?? path.join(dataDir, 'avatars');
+  const uploadsDir = options.uploadsDir ?? path.join(dataDir, 'uploads');
   const staticDir = options.staticDir ?? path.resolve(process.cwd(), 'dist', 'client');
 
   fs.mkdirSync(avatarsDir, { recursive: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
 
   const db = new StudioDB(dbPath);
   const app = express();
 
   app.use(cors());
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '10mb' }));
   app.use('/avatars', express.static(avatarsDir));
+  app.use('/uploads', express.static(uploadsDir));
 
   const storage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, avatarsDir),
@@ -37,6 +42,15 @@ export function createApp(options: CreateAppOptions = {}) {
     },
   });
   const upload = multer({ storage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+  const mediaStorage = multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadsDir),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').slice(0, 10) || '.bin';
+      cb(null, `${uuidv4()}${ext}`);
+    },
+  });
+  const mediaUpload = multer({ storage: mediaStorage, limits: { fileSize: 50 * 1024 * 1024 } });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'omarchy-character-studio' });
@@ -96,6 +110,25 @@ export function createApp(options: CreateAppOptions = {}) {
     res.status(201).json({ avatar_url: `/avatars/${req.file.filename}` });
   });
 
+  // Chat media upload (images & videos)
+  app.post('/api/media/upload', mediaUpload.single('file'), (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No media file provided' });
+    }
+    const mime = req.file.mimetype || 'application/octet-stream';
+    if (!mime.startsWith('image/') && !mime.startsWith('video/')) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(400).json({ error: 'Only image and video files are supported' });
+    }
+    const attachment: MediaAttachment = {
+      url: `/uploads/${req.file.filename}`,
+      mimeType: mime,
+      name: req.file.originalname || req.file.filename,
+      kind: mime.startsWith('video/') ? 'video' : 'image',
+    };
+    res.status(201).json(attachment);
+  });
+
   // Sessions & Messages
   app.get('/api/sessions', (req, res) => {
     const characterId = typeof req.query.characterId === 'string' ? req.query.characterId : undefined;
@@ -133,11 +166,14 @@ export function createApp(options: CreateAppOptions = {}) {
     if (!char) return res.status(404).json({ error: 'Character not found' });
 
     const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
-    if (!content) return res.status(400).json({ error: 'content is required' });
+    const attachments: MediaAttachment[] = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (!content && attachments.length === 0) {
+      return res.status(400).json({ error: 'content or attachments required' });
+    }
 
     const settings = db.getSettings();
     const userFlags = settings.moderationEnabled ? analyzeLocalModeration(content) : [];
-    const userMsg = db.addMessage(session.id, 'user', content, userFlags);
+    const userMsg = db.addMessage(session.id, 'user', content, userFlags, attachments);
 
     const history = db.listMessages(session.id);
     const systemPromptParts = [
@@ -146,9 +182,38 @@ export function createApp(options: CreateAppOptions = {}) {
       char.personality_traits.length ? `Personality Traits: ${char.personality_traits.join(', ')}` : '',
     ].filter(Boolean);
 
+    const toOpenAIMessage = (m: (typeof history)[number]): OpenAIMessage => {
+      if (!m.attachments || m.attachments.length === 0) {
+        return { role: m.role, content: m.content };
+      }
+      const parts: OpenAIContentPart[] = [];
+      const videoNotes = m.attachments
+        .filter((a) => a.kind === 'video')
+        .map((a) => `[Attached video: ${a.name}]`)
+        .join('\n');
+      const combinedText = [m.content, videoNotes].filter(Boolean).join('\n');
+      if (combinedText) {
+        parts.push({ type: 'text', text: combinedText });
+      }
+      for (const att of m.attachments) {
+        if (att.kind === 'image' && att.url.startsWith('/uploads/')) {
+          const filename = path.basename(att.url);
+          const filePath = path.join(uploadsDir, filename);
+          if (fs.existsSync(filePath)) {
+            const b64 = fs.readFileSync(filePath).toString('base64');
+            parts.push({
+              type: 'image_url',
+              image_url: { url: `data:${att.mimeType};base64,${b64}` },
+            });
+          }
+        }
+      }
+      return { role: m.role, content: parts.length > 0 ? parts : m.content };
+    };
+
     const llmMessages: OpenAIMessage[] = [
       { role: 'system', content: systemPromptParts.join('\n') },
-      ...history.map((m) => ({ role: m.role, content: m.content })),
+      ...history.map(toOpenAIMessage),
     ];
 
     res.setHeader('Content-Type', 'text/event-stream');

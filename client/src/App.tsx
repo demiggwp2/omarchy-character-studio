@@ -3,8 +3,10 @@ import {
   Bot,
   Download,
   Edit3,
+  Film,
   Image as ImageIcon,
   MessageSquare,
+  Paperclip,
   Plus,
   Search,
   Send,
@@ -14,8 +16,9 @@ import {
   Terminal,
   Trash2,
   BookOpen,
+  X,
 } from 'lucide-react';
-import type { BotMode, Character, ChatMessage, ChatSession, StudioSettings } from '../../shared/types';
+import type { BotMode, Character, ChatMessage, ChatSession, MediaAttachment, StudioSettings } from '../../shared/types';
 import {
   createCharacter,
   createSession,
@@ -28,6 +31,7 @@ import {
   saveSettings,
   streamChat,
   updateCharacter,
+  uploadMedia,
 } from './api';
 import { CharacterModal } from './components/CharacterModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -67,6 +71,8 @@ export default function App() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [chatError, setChatError] = useState('');
   const [input, setInput] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<MediaAttachment[]>([]);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [settings, setSettings] = useState<StudioSettings | null>(null);
   const [showCharModal, setShowCharModal] = useState(false);
   const [editingChar, setEditingChar] = useState<Character | null>(null);
@@ -95,6 +101,7 @@ export default function App() {
   async function handleSelectCharacter(char: Character) {
     setSelectedChar(char);
     setChatError('');
+    setPendingAttachments([]);
     const list = await fetchSessions(char.id);
     setSessions(list);
     if (list.length > 0) {
@@ -114,12 +121,14 @@ export default function App() {
     setSessions((prev) => [created, ...prev]);
     setActiveSession(created);
     setMessages(await fetchMessages(created.id));
+    setPendingAttachments([]);
     setChatError('');
   }
 
   async function handleSelectSession(session: ChatSession) {
     setActiveSession(session);
     setMessages(await fetchMessages(session.id));
+    setPendingAttachments([]);
     setChatError('');
   }
 
@@ -138,28 +147,54 @@ export default function App() {
     }
   }
 
+  async function handleFileAttach(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    setUploadingMedia(true);
+    setChatError('');
+    try {
+      const uploaded: MediaAttachment[] = [];
+      for (const file of files) {
+        uploaded.push(await uploadMedia(file));
+      }
+      setPendingAttachments((prev) => [...prev, ...uploaded]);
+    } catch (err) {
+      setChatError((err as Error).message);
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
   async function handleSend(textOverride?: string) {
     const content = (textOverride ?? input).trim();
-    if (!content || !activeSession || isStreaming) return;
+    const attachmentsToSend = textOverride ? [] : pendingAttachments;
+    if ((!content && attachmentsToSend.length === 0) || !activeSession || isStreaming) return;
     setInput('');
+    if (!textOverride) setPendingAttachments([]);
     setChatError('');
     setIsStreaming(true);
     setStreamingText('');
 
-    await streamChat(activeSession.id, content, {
-      onUserMessage: (msg) => setMessages((prev) => [...prev, msg]),
-      onToken: (token) => setStreamingText((prev) => prev + token),
-      onDone: (msg) => {
-        setMessages((prev) => [...prev, msg]);
-        setStreamingText('');
-        setIsStreaming(false);
+    await streamChat(
+      activeSession.id,
+      content,
+      {
+        onUserMessage: (msg) => setMessages((prev) => [...prev, msg]),
+        onToken: (token) => setStreamingText((prev) => prev + token),
+        onDone: (msg) => {
+          setMessages((prev) => [...prev, msg]);
+          setStreamingText('');
+          setIsStreaming(false);
+        },
+        onError: (err) => {
+          setChatError(err);
+          setStreamingText('');
+          setIsStreaming(false);
+        },
       },
-      onError: (err) => {
-        setChatError(err);
-        setStreamingText('');
-        setIsStreaming(false);
-      },
-    });
+      attachmentsToSend
+    );
   }
 
   function handleExportMarkdown() {
@@ -451,6 +486,27 @@ export default function App() {
                               : 'bg-[#141820] text-zinc-200 ring-1 ring-zinc-800'
                           }`}
                         >
+                          {m.attachments && m.attachments.length > 0 && (
+                            <div className="mb-2 flex flex-wrap gap-2">
+                              {m.attachments.map((att, idx) =>
+                                att.kind === 'video' ? (
+                                  <video
+                                    key={`${att.url}-${idx}`}
+                                    src={att.url}
+                                    controls
+                                    className="max-h-64 max-w-full rounded-lg border border-zinc-700 bg-black"
+                                  />
+                                ) : (
+                                  <img
+                                    key={`${att.url}-${idx}`}
+                                    src={att.url}
+                                    alt={att.name}
+                                    className="max-h-64 max-w-full rounded-lg border border-zinc-700 object-contain"
+                                  />
+                                )
+                              )}
+                            </div>
+                          )}
                           {m.content}
                         </div>
                         {m.moderation_flags.length > 0 && (
@@ -504,6 +560,37 @@ export default function App() {
 
                   {/* Composer */}
                   <div className="border-t border-zinc-800/80 bg-[#0e1116] p-4">
+                    {pendingAttachments.length > 0 && (
+                      <div className="mx-auto mb-2.5 flex max-w-3xl flex-wrap gap-2">
+                        {pendingAttachments.map((att, idx) => (
+                          <div
+                            key={`${att.url}-${idx}`}
+                            className="relative flex items-center gap-2 rounded-lg border border-zinc-700 bg-[#111419] p-1.5 pr-7"
+                          >
+                            {att.kind === 'video' ? (
+                              <Film className="h-8 w-8 shrink-0 text-emerald-400" />
+                            ) : (
+                              <img
+                                src={att.url}
+                                alt={att.name}
+                                className="h-8 w-8 shrink-0 rounded object-cover"
+                              />
+                            )}
+                            <span className="max-w-[140px] truncate text-xs text-zinc-300">{att.name}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="absolute right-1 top-1 rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                              title="Remove attachment"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -511,16 +598,33 @@ export default function App() {
                       }}
                       className="mx-auto flex max-w-3xl gap-2"
                     >
+                      <label
+                        className={`inline-flex cursor-pointer items-center justify-center rounded-xl border border-zinc-800 bg-[#0b0d10] px-3 text-zinc-400 hover:border-emerald-500/50 hover:text-emerald-300 ${
+                          uploadingMedia || isStreaming ? 'pointer-events-none opacity-40' : ''
+                        }`}
+                        title="Attach picture or video"
+                      >
+                        <Paperclip className="h-4 w-4" />
+                        <input
+                          type="file"
+                          accept="image/*,video/*"
+                          multiple
+                          onChange={handleFileAttach}
+                          className="hidden"
+                        />
+                      </label>
                       <input
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
                         disabled={isStreaming}
-                        placeholder={`Message ${selectedChar.name}...`}
+                        placeholder={
+                          uploadingMedia ? 'Uploading media...' : `Message ${selectedChar.name}...`
+                        }
                         className="flex-1 rounded-xl border border-zinc-800 bg-[#0b0d10] px-4 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
                       />
                       <button
                         type="submit"
-                        disabled={isStreaming || !input.trim()}
+                        disabled={isStreaming || uploadingMedia || (!input.trim() && pendingAttachments.length === 0)}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
                       >
                         <Send className="h-4 w-4" />

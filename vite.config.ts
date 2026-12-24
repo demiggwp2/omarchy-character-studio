@@ -14,6 +14,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://localhost:4177',
       '/avatars': 'http://localhost:4177',
+      '/uploads': 'http://localhost:4177',
     },
   },
 });

@@ -114,6 +114,7 @@ export async function streamChat(
     onToken: (token: string) => void;
     onDone: (msg: ChatMessage) => void;
     onError: (err: string) => void;
+    onNotice?: (notice: string) => void;
   },
   attachments: MediaAttachment[] = []
 ) {
@@ -150,6 +151,8 @@ export async function streamChat(
           callbacks.onToken(event.token);
         } else if (event.type === 'done') {
           callbacks.onDone(event.message);
+        } else if (event.type === 'notice' && callbacks.onNotice) {
+          callbacks.onNotice(event.notice);
         } else if (event.type === 'error') {
           callbacks.onError(event.error);
         }

@@ -70,6 +70,7 @@ export default function App() {
   const [streamingText, setStreamingText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [chatError, setChatError] = useState('');
+  const [chatNotice, setChatNotice] = useState('');
   const [input, setInput] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<MediaAttachment[]>([]);
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -101,6 +102,7 @@ export default function App() {
   async function handleSelectCharacter(char: Character) {
     setSelectedChar(char);
     setChatError('');
+    setChatNotice('');
     setPendingAttachments([]);
     const list = await fetchSessions(char.id);
     setSessions(list);
@@ -123,6 +125,7 @@ export default function App() {
     setMessages(await fetchMessages(created.id));
     setPendingAttachments([]);
     setChatError('');
+    setChatNotice('');
   }
 
   async function handleSelectSession(session: ChatSession) {
@@ -130,6 +133,7 @@ export default function App() {
     setMessages(await fetchMessages(session.id));
     setPendingAttachments([]);
     setChatError('');
+    setChatNotice('');
   }
 
   async function handleDeleteSession(id: string) {
@@ -182,6 +186,7 @@ export default function App() {
       {
         onUserMessage: (msg) => setMessages((prev) => [...prev, msg]),
         onToken: (token) => setStreamingText((prev) => prev + token),
+        onNotice: (notice) => setChatNotice(notice),
         onDone: (msg) => {
           setMessages((prev) => [...prev, msg]);
           setStreamingText('');
@@ -532,6 +537,25 @@ export default function App() {
                         className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-300"
                       >
                         <strong>Local LLM Error:</strong> {chatError}
+                      </div>
+                    )}
+
+                    {chatNotice && (
+                      <div
+                        role="status"
+                        className="flex items-start justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+                      >
+                        <span>
+                          <strong>Note:</strong> {chatNotice}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setChatNotice('')}
+                          className="text-amber-300 hover:text-amber-100"
+                          aria-label="Dismiss notice"
+                        >
+                          ×
+                        </button>
                       </div>
                     )}
 

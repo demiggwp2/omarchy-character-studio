@@ -28,6 +28,8 @@ export function createApp(options: CreateAppOptions = {}) {
 
   const db = new StudioDB(dbPath);
   const app = express();
+  // Models (keyed by base URL + model name) that rejected image input; later turns skip images for them.
+  const textOnlyModels = new Set<string>();
 
   app.use(cors());
   app.use(express.json({ limit: '10mb' }));
@@ -182,16 +184,23 @@ export function createApp(options: CreateAppOptions = {}) {
       char.personality_traits.length ? `Personality Traits: ${char.personality_traits.join(', ')}` : '',
     ].filter(Boolean);
 
-    const toOpenAIMessage = (m: (typeof history)[number]): OpenAIMessage => {
+    const toOpenAIMessage = (m: (typeof history)[number], includeImages: boolean): OpenAIMessage => {
       if (!m.attachments || m.attachments.length === 0) {
         return { role: m.role, content: m.content };
       }
-      const parts: OpenAIContentPart[] = [];
-      const videoNotes = m.attachments
-        .filter((a) => a.kind === 'video')
-        .map((a) => `[Attached video: ${a.name}]`)
+      const notes = m.attachments
+        .filter((a) => a.kind === 'video' || !includeImages)
+        .map((a) =>
+          a.kind === 'video'
+            ? `[Attached video: ${a.name}]`
+            : `[Attached image: ${a.name} — the current model cannot view images, so respond based on the text and the file name]`
+        )
         .join('\n');
-      const combinedText = [m.content, videoNotes].filter(Boolean).join('\n');
+      const combinedText = [m.content, notes].filter(Boolean).join('\n');
+      if (!includeImages) {
+        return { role: m.role, content: combinedText };
+      }
+      const parts: OpenAIContentPart[] = [];
       if (combinedText) {
         parts.push({ type: 'text', text: combinedText });
       }
@@ -208,24 +217,47 @@ export function createApp(options: CreateAppOptions = {}) {
           }
         }
       }
-      return { role: m.role, content: parts.length > 0 ? parts : m.content };
+      return { role: m.role, content: parts.length > 0 ? parts : combinedText };
     };
 
-    const llmMessages: OpenAIMessage[] = [
+    const buildMessages = (includeImages: boolean): OpenAIMessage[] => [
       { role: 'system', content: systemPromptParts.join('\n') },
-      ...history.map(toOpenAIMessage),
+      ...history.map((m) => toOpenAIMessage(m, includeImages)),
     ];
+
+    const historyHasImages = history.some((m) => m.attachments?.some((a) => a.kind === 'image'));
+    const modelKnownTextOnly = textOnlyModels.has(`${settings.llmBaseUrl}|${settings.model}`);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.write(`data: ${JSON.stringify({ type: 'user_message', message: userMsg })}\n\n`);
 
+    const textOnlyNotice = `${settings.model} can't view images, so pictures were sent as file names only. Switch to a vision model in Local LLM settings to let the AI see them.`;
+    if (historyHasImages && modelKnownTextOnly) {
+      res.write(`data: ${JSON.stringify({ type: 'notice', notice: textOnlyNotice })}\n\n`);
+    }
+
     let fullAssistantReply = '';
-    try {
-      for await (const token of streamChatCompletion(settings, llmMessages)) {
+    const runStream = async (includeImages: boolean) => {
+      for await (const token of streamChatCompletion(settings, buildMessages(includeImages))) {
         fullAssistantReply += token;
         res.write(`data: ${JSON.stringify({ type: 'token', token })}\n\n`);
+      }
+    };
+
+    try {
+      const tryImages = historyHasImages && !modelKnownTextOnly;
+      try {
+        await runStream(tryImages);
+      } catch (err) {
+        const msg = (err as Error).message || '';
+        const rejectedImages =
+          tryImages && fullAssistantReply === '' && /\(400\)/.test(msg) && /multimodal|image|vision/i.test(msg);
+        if (!rejectedImages) throw err;
+        textOnlyModels.add(`${settings.llmBaseUrl}|${settings.model}`);
+        res.write(`data: ${JSON.stringify({ type: 'notice', notice: textOnlyNotice })}\n\n`);
+        await runStream(false);
       }
       const assistantFlags = settings.moderationEnabled ? analyzeLocalModeration(fullAssistantReply) : [];
       const assistantMsg = db.addMessage(session.id, 'assistant', fullAssistantReply, assistantFlags);

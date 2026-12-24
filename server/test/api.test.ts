@@ -117,3 +117,99 @@ test('Characters CRUD, sessions, settings, and SSE streaming with mock local LLM
     mockLlm.close();
   }
 });
+
+test('Falls back to text-only when the local model rejects images', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const uploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocs-uploads-'));
+
+  let chatCalls = 0;
+  let lastBody = '';
+  const mockLlm = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        chatCalls++;
+        lastBody = body;
+        if (body.includes('image_url')) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { message: 'Multimodal data provided, but model does not support multimodal requests.' },
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Text-only reply' } }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const llmPort = await startServer(mockLlm);
+
+  const { app, db } = createApp({ dbPath: ':memory:', uploadsDir });
+  const appServer = http.createServer(app);
+  const appPort = await startServer(appServer);
+  const base = `http://127.0.0.1:${appPort}`;
+
+  try {
+    await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ llmBaseUrl: `http://127.0.0.1:${llmPort}/v1`, model: 'text-only-model' }),
+    });
+
+    const chars = (await (await fetch(`${base}/api/characters`)).json()) as { id: string }[];
+    const session = (await (
+      await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId: chars[0].id }),
+      })
+    ).json()) as { id: string };
+
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const form = new FormData();
+    form.append('file', new Blob([png], { type: 'image/png' }), 'scene.png');
+    const uploadRes = await fetch(`${base}/api/media/upload`, { method: 'POST', body: form });
+    assert.equal(uploadRes.status, 201);
+    const attachment = await uploadRes.json();
+
+    const chatRes = await fetch(`${base}/api/sessions/${session.id}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'What do you see?', attachments: [attachment] }),
+    });
+    const sse = await chatRes.text();
+    assert.ok(sse.includes('"type":"notice"'), 'should emit a notice');
+    assert.ok(sse.includes('Text-only reply'));
+    assert.ok(!sse.includes('"type":"error"'));
+    assert.equal(chatCalls, 2);
+    assert.ok(lastBody.includes('scene.png'));
+
+    // Second message: model is remembered as text-only, no failed image attempt
+    const chatRes2 = await fetch(`${base}/api/sessions/${session.id}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Continue.' }),
+    });
+    const sse2 = await chatRes2.text();
+    assert.ok(sse2.includes('Text-only reply'));
+    assert.equal(chatCalls, 3);
+  } finally {
+    db.close();
+    appServer.close();
+    mockLlm.close();
+    fs.rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
